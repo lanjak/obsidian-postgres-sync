@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      postgrest:
+        image: postgrest/postgrest:v16.6
+        env:
+          # The authenticator password and the schema are set up by scripts/test-db.sh;
+          # PostgREST retries the connection until then.
+          PGRST_DB_URI: postgres://authenticator:test@postgres:5432/postgres
+          PGRST_DB_SCHEMAS: public
+          PGRST_DB_ANON_ROLE: web_anon
+          PGRST_DB_PRE_REQUEST: public.check_bearer_token
+        ports:
+          - 3000:3000
+    env:
+      DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      NOTES_URL: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      - run: npm test
+
+      - run: npm run typecheck
+
+      - run: npm run validate:obsidian
+
+      - run: npm run build
+
+      - name: Database and PostgREST tests
+        run: scripts/test-db.sh

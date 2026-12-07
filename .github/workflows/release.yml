@@ -11,14 +11,18 @@ permissions:
   attestations: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - run: npm ci
 
@@ -36,12 +40,6 @@ jobs:
             throw new Error(`Tag ${tag} does not match package.json, manifest.json, and versions.json`);
           }
           NODE
-
-      - run: npm test
-
-      - run: npm run typecheck
-
-      - run: npm run validate:obsidian
 
       - run: npm run build
 
