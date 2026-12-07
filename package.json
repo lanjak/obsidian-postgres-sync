@@ -1,6 +1,6 @@
 {
   "name": "obsidian-postgres-sync",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Syncs an Obsidian vault to Postgres (via PostgREST) instead of Obsidian Sync/CouchDB",
   "license": "MIT",
   "repository": {
@@ -11,6 +11,7 @@
     "build": "node esbuild.config.mjs production",
     "dev": "node esbuild.config.mjs",
     "test": "node --import tsx --test tests/*.test.ts",
+    "test:db": "scripts/test-db.sh",
     "typecheck": "tsc --noEmit",
     "validate:obsidian": "obsidian-plugin-validator ."
   },
@@ -21,5 +22,8 @@
     "obsidian-plugin-validator": "1.0.6",
     "tsx": "^4.23.12",
     "typescript": "^5.7.0"
+  },
+  "dependencies": {
+    "node-diff3": "4.0.0"
   }
 }

@@ -1,6 +1,10 @@
-import { Plugin, TFile, Notice } from "obsidian";
+import { Notice, Platform, Plugin, TFile } from "obsidian";
 import { DEFAULT_SETTINGS, QdrantSyncSettings, QdrantSyncSettingTab } from "./settings";
 import { SyncEngine } from "./sync";
+import { RestoreVersionModal } from "./restore-modal";
+import { desktopHostName } from "./http";
+
+const DEVICE_NAME_KEY = "postgres-sync-device-name";
 
 export default class PostgresSyncPlugin extends Plugin {
   settings!: QdrantSyncSettings;
@@ -12,26 +16,35 @@ export default class PostgresSyncPlugin extends Plugin {
 
     this.addSettingTab(new QdrantSyncSettingTab(this.app, this));
 
-    this.registerEvent(
-      this.app.vault.on("create", (file) => {
-        if (file instanceof TFile) this.sync.schedulePush(file);
-      }),
-    );
-    this.registerEvent(
-      this.app.vault.on("modify", (file) => {
-        if (file instanceof TFile) this.sync.schedulePush(file);
-      }),
-    );
-    this.registerEvent(
-      this.app.vault.on("delete", (file) => {
-        void this.sync.pushDelete(file.path);
-      }),
-    );
-    this.registerEvent(
-      this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof TFile) void this.sync.pushRename(oldPath, file);
-      }),
-    );
+    // Registered after the layout is ready, so the create events of the vault load are not handled one by one.
+    this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(
+        this.app.vault.on("create", (file) => {
+          if (file instanceof TFile) this.sync.fileChanged(file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on("modify", (file) => {
+          if (file instanceof TFile) this.sync.fileChanged(file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on("delete", (file) => {
+          if (file instanceof TFile) this.sync.fileDeleted(file.path);
+        }),
+      );
+      this.registerEvent(
+        this.app.vault.on("rename", (file, oldPath) => {
+          if (file instanceof TFile) this.sync.fileRenamed(oldPath, file.path);
+        }),
+      );
+
+      if (this.sync.isConfigured()) {
+        void this.sync.start();
+      } else {
+        new Notice("Postgres sync: configure the plugin in settings to start syncing");
+      }
+    });
 
     this.addCommand({
       id: "pull-now",
@@ -40,16 +53,58 @@ export default class PostgresSyncPlugin extends Plugin {
         void this.sync.pull().then(() => new Notice("Postgres sync: pull complete"));
       },
     });
-
-    if (this.sync.isConfigured()) {
-      this.sync.startPulling();
-    } else {
-      new Notice("Postgres sync: configure the plugin in settings to start syncing");
-    }
+    this.addCommand({
+      id: "restore-version",
+      name: "Restore an earlier version of this note",
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        const api = this.sync.notesApi;
+        if (!file || file.extension !== "md" || !api) return false;
+        if (!checking) new RestoreVersionModal(this.app, api, file.path).open();
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "apply-held-deletions",
+      name: "Apply held deletions",
+      callback: () => void this.sync.applyHeldDeletions().then((n) => new Notice(`Postgres sync: deleted ${n} notes on the server.`)),
+    });
+    this.addCommand({
+      id: "restore-held-deletions",
+      name: "Restore held deletions",
+      callback: () => void this.sync.restoreHeldDeletions().then((n) => new Notice(`Postgres sync: restored ${n} notes.`)),
+    });
+    this.addCommand({
+      id: "apply-remote-deletions",
+      name: "Apply remote deletions",
+      callback: () => void this.sync.applyRemoteDeletions().then((n) => new Notice(`Postgres sync: moved ${n} notes to the trash.`)),
+    });
+    this.addCommand({
+      id: "keep-remotely-deleted-notes",
+      name: "Keep remotely deleted notes",
+      callback: () => void this.sync.keepRemotelyDeletedNotes().then((n) => new Notice(`Postgres sync: kept ${n} notes.`)),
+    });
   }
 
   onunload(): void {
-    this.sync.stopPulling();
+    this.sync.stop();
+  }
+
+  /**
+   * The name of this device in the history and in conflict copies. Stored in
+   * this device's local storage, not in data.json, so a copied vault does not
+   * take the name with it.
+   */
+  deviceName(): string {
+    const stored = this.app.loadLocalStorage(DEVICE_NAME_KEY) as string | null;
+    if (stored) return stored;
+    const name = desktopHostName() ?? `${Platform.isIosApp ? "ios" : "android"}-${Math.random().toString(16).slice(2, 6)}`;
+    this.app.saveLocalStorage(DEVICE_NAME_KEY, name);
+    return name;
+  }
+
+  setDeviceName(name: string): void {
+    this.app.saveLocalStorage(DEVICE_NAME_KEY, name.trim() || null);
   }
 
   async loadSettings(): Promise<void> {

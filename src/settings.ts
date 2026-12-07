@@ -9,8 +9,6 @@ export interface QdrantSyncSettings {
   pullIntervalSeconds: number;
   clientCertPath: string;
   clientKeyPath: string;
-  lastSyncCursor: number;
-  lastSyncRevision: number;
 }
 
 export const DEFAULT_SETTINGS: QdrantSyncSettings = {
@@ -21,8 +19,6 @@ export const DEFAULT_SETTINGS: QdrantSyncSettings = {
   pullIntervalSeconds: 30,
   clientCertPath: "",
   clientKeyPath: "",
-  lastSyncCursor: 0,
-  lastSyncRevision: 0,
 };
 
 export class QdrantSyncSettingTab extends PluginSettingTab {
@@ -33,7 +29,17 @@ export class QdrantSyncSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  override getControlValue(key: string): unknown {
+    // The device name lives in this device's local storage, not in data.json.
+    if (key === "deviceName") return this.plugin.deviceName();
+    return super.getControlValue(key);
+  }
+
   override setControlValue(key: string, value: unknown): void | Promise<void> {
+    if (key === "deviceName") {
+      this.plugin.setDeviceName(typeof value === "string" ? value : "");
+      return;
+    }
     if ((key === "postgrestUrl" || key === "embedUrl") && typeof value === "string") {
       value = value.replace(/\/+$/, "");
     }
@@ -78,14 +84,17 @@ export class QdrantSyncSettingTab extends PluginSettingTab {
         control: { type: "number", key: "pullIntervalSeconds", min: 5 },
       },
       {
-        name: "Force full resync",
-        desc: "Reset the sync cursor to 0 and re-pull everything on next interval - use if this device missed changes",
+        name: "Device name",
+        desc: "Shown in the note history and in the names of conflict copies. Stored on this device only.",
+        control: { type: "text", key: "deviceName" },
+      },
+      {
+        name: "Reset sync state",
+        desc: "Forget what this device last synced and compare every note with the server again. Notes that differ and have no common version get a conflict copy. Use only if sync on this device is stuck.",
         render: (setting) => {
           setting.addButton((btn) =>
-            btn.setButtonText("Reset Cursor").onClick(async () => {
-              this.plugin.settings.lastSyncCursor = 0;
-              this.plugin.settings.lastSyncRevision = 0;
-              await this.plugin.saveSettings();
+            btn.setButtonText("Reset").onClick(async () => {
+              await this.plugin.sync.resetSyncState();
             }),
           );
         },

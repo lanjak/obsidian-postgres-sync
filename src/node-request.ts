@@ -18,12 +18,15 @@ export interface HttpResponse {
   json: unknown;
 }
 
-export async function nodeRequest(settings: ClientCertSettings, req: HttpRequest): Promise<HttpResponse> {
-  /* eslint-disable @typescript-eslint/no-require-imports -- Obsidian loads plugins as CommonJS with Node's require on desktop. A dynamic import() would go to the browser loader. Only request() in http.ts calls this, and only on desktop. */
-  const https = require("https") as typeof import("https");
-  const { readFile } = require("fs/promises") as typeof import("fs/promises");
-  const { homedir } = require("os") as typeof import("os");
-  /* eslint-enable @typescript-eslint/no-require-imports -- end of the desktop-only Node modules. */
+/** The Node modules nodeRequest() needs. http.ts loads them on desktop only; tests pass them in. */
+export interface NodeModules {
+  https: typeof import("https");
+  readFile: typeof import("fs/promises").readFile;
+  homedir: typeof import("os").homedir;
+}
+
+export async function nodeRequest(settings: ClientCertSettings, req: HttpRequest, node: NodeModules): Promise<HttpResponse> {
+  const { https, readFile, homedir } = node;
   const expandHome = (path: string) => (path.startsWith("~/") ? homedir() + path.slice(1) : path);
   const cert = settings.clientCertPath ? await readFile(expandHome(settings.clientCertPath)) : undefined;
   const key = settings.clientKeyPath ? await readFile(expandHome(settings.clientKeyPath)) : undefined;
@@ -52,3 +55,4 @@ export function parseJson(text: string): unknown {
     return undefined;
   }
 }
+

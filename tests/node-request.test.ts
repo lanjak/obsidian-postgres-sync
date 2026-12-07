@@ -6,7 +6,11 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { nodeRequest } from "../src/node-request";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { nodeRequest as request, type ClientCertSettings, type HttpRequest } from "../src/node-request";
+
+const nodeRequest = (settings: ClientCertSettings, req: HttpRequest) => request(settings, req, { https, readFile, homedir });
 
 // A CA, a server certificate for localhost and a client certificate, made with
 // openssl in a temporary directory.
