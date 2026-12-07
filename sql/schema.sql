@@ -158,3 +158,6 @@ $$ language plpgsql;
 
 revoke execute on function public.check_bearer_token() from public;
 grant execute on function public.check_bearer_token() to web_anon;
+
+-- Postgres Sync 0.2.0 objects. psql runs this file relative to this one.
+\ir migrations/0.2.0-three-way-sync.sql
