@@ -7,6 +7,8 @@ export interface QdrantSyncSettings {
   embedUrl: string;
   embedApiKey: string;
   pullIntervalSeconds: number;
+  clientCertPath: string;
+  clientKeyPath: string;
   lastSyncCursor: number;
   lastSyncRevision: number;
 }
@@ -17,6 +19,8 @@ export const DEFAULT_SETTINGS: QdrantSyncSettings = {
   embedUrl: "",
   embedApiKey: "",
   pullIntervalSeconds: 30,
+  clientCertPath: "",
+  clientKeyPath: "",
   lastSyncCursor: 0,
   lastSyncRevision: 0,
 };
@@ -57,6 +61,16 @@ export class QdrantSyncSettingTab extends PluginSettingTab {
         name: "Embed API key",
         desc: "Optional - only needed if the embedding server requires auth. Sent as an Authorization: Bearer header.",
         control: { type: "text", key: "embedApiKey" },
+      },
+      {
+        name: "Client certificate (desktop)",
+        desc: "Optional - path to a PEM certificate to present when the server asks for one, e.g. ~/.config/raictx/device.pem",
+        control: { type: "text", key: "clientCertPath" },
+      },
+      {
+        name: "Client certificate key (desktop)",
+        desc: "Optional - path to the PEM private key for the client certificate",
+        control: { type: "text", key: "clientKeyPath" },
       },
       {
         name: "Pull interval (seconds)",

@@ -1,4 +1,4 @@
-import { requestUrl } from "obsidian";
+import { request, type ClientCertSettings } from "./http";
 import { writeNoteConditionally } from "./conditional-write";
 import { collectRevisionPages, revisionPageQuery } from "./recovery";
 
@@ -60,13 +60,13 @@ export async function sha256(text: string): Promise<string> {
     .join("");
 }
 
-interface EmbedSettings {
+interface EmbedSettings extends ClientCertSettings {
   embedUrl: string;
   embedApiKey: string;
 }
 
 export async function embed(settings: EmbedSettings, text: string, task: "search_document" | "search_query"): Promise<number[]> {
-  const res = await requestUrl({
+  const res = await request(settings, {
     url: `${settings.embedUrl}/embedding`,
     method: "POST",
     contentType: "application/json",
@@ -77,7 +77,7 @@ export async function embed(settings: EmbedSettings, text: string, task: "search
   return body[0].embedding[0];
 }
 
-interface PostgrestSettings {
+interface PostgrestSettings extends ClientCertSettings {
   postgrestUrl: string;
   apiToken: string;
 }
@@ -98,7 +98,7 @@ function throwOnError(res: { status: number; text: string }, context: string): v
 }
 
 export async function upsertNote(settings: PostgrestSettings, id: string, vector: number[] | null, payload: NotePayload): Promise<void> {
-  const res = await requestUrl({
+  const res = await request(settings, {
     url: `${settings.postgrestUrl}/notes?on_conflict=id`,
     method: "POST",
     headers: headers(settings, { Prefer: "resolution=merge-duplicates,return=minimal" }),
@@ -112,7 +112,6 @@ export async function upsertNote(settings: PostgrestSettings, id: string, vector
       deleted: payload.deleted,
       embedding: vector,
     }),
-    throw: false,
   });
   throwOnError(res, `upsert ${payload.path}`);
 }
@@ -124,7 +123,7 @@ export async function upsertNoteIfUnchanged(
   payload: NotePayload,
   expectedRevision: number | undefined,
 ): Promise<boolean> {
-  const result = await writeNoteConditionally(settings, id, vector, payload, expectedRevision, requestUrl);
+  const result = await writeNoteConditionally(settings, id, vector, payload, expectedRevision, (req) => request(settings, req));
   return result === "applied";
 }
 
@@ -135,23 +134,21 @@ export interface ChangedRows {
 
 /** Page through a bounded revision snapshot with keyset pagination. */
 export async function scrollChangedSince(settings: PostgrestSettings, sinceRevision: number): Promise<ChangedRows> {
-  const highWaterResponse = await requestUrl({
+  const highWaterResponse = await request(settings, {
     url: `${settings.postgrestUrl}/notes?order=sync_revision.desc&limit=1&select=sync_revision`,
     method: "GET",
     headers: headers(settings),
-    throw: false,
   });
   throwOnError(highWaterResponse, "read revision high-water mark");
   const highWaterRows = highWaterResponse.json as Array<{ sync_revision: number }>;
   const highWaterRevision = highWaterRows[0]?.sync_revision ?? sinceRevision;
   const limit = 100;
   const rows = await collectRevisionPages(sinceRevision, highWaterRevision, limit, async (afterRevision, highWater, pageLimit) => {
-    const res = await requestUrl({
+    const res = await request(settings, {
       url: `${settings.postgrestUrl}/notes?${revisionPageQuery(afterRevision, highWater, pageLimit)}`,
       method: "GET",
       headers: headers(settings),
-      throw: false,
-    });
+      });
     throwOnError(res, "scroll changed-since");
     const page = res.json as NoteRowJson[];
     return page.map(rowToNoteRow);
@@ -160,11 +157,10 @@ export async function scrollChangedSince(settings: PostgrestSettings, sinceRevis
 }
 
 export async function getNoteByPath(settings: PostgrestSettings, path: string): Promise<NoteRow | undefined> {
-  const res = await requestUrl({
+  const res = await request(settings, {
     url: `${settings.postgrestUrl}/notes?path=eq.${encodeURIComponent(path)}&limit=1&select=id,sync_revision,path,content,content_hash,mtime,size,deleted`,
     method: "GET",
     headers: headers(settings),
-    throw: false,
   });
   throwOnError(res, `lookup ${path}`);
   const rows = res.json as NoteRowJson[];

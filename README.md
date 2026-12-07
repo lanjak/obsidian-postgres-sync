@@ -55,6 +55,9 @@ Open the plugin settings and fill in:
 - **API key** - the key you set in `app_settings.bearer_token`.
 - **Embedding server URL** - your llama.cpp embedding server's address.
 - **Embed API key** - optional, only needed if your embedding server requires auth.
+- **Client certificate** and **Client certificate key** - optional, desktop only. Paths to PEM files that the plugin presents when a server asks for a TLS client certificate (for example a reverse proxy with mutual TLS). `~/` is expanded.
+
+On desktop the plugin sends its requests with Node's `https` module. Obsidian's `requestUrl` cancels any request where the server asks for a client certificate, even when the certificate is optional. Mobile uses `requestUrl`, so a server that asks for a client certificate does not work on mobile.
 
 Do this on every device you want synced, pointing at the same PostgREST instance. The plugin pulls remote notes and reconciles existing local notes when it starts. You can also run the "Pull changes from Postgres now" command.
 
