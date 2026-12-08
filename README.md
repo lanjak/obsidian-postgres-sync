@@ -41,6 +41,7 @@ Version 0.2.0 needs [`sql/migrations/0.2.0-three-way-sync.sql`](sql/migrations/0
    psql -v ON_ERROR_STOP=1 "$DATABASE_URL" -f sql/migrations/0.2.0-three-way-sync.sql
    ```
    Clients older than 0.2.0 continue to work after this step.
+   If tools such as notes-axi search your notes, also apply [`sql/migrations/0.2.0-search-notes.sql`](sql/migrations/0.2.0-search-notes.sql). It adds the `search_notes` function. The plugin does not use it.
 3. Install 0.2.0 on every device. Update any other program that writes to the `notes` table to use `rpc/sync_write` (see below).
 4. Stop writes that do not use `rpc/sync_write`:
    ```sql
