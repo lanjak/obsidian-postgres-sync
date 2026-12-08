@@ -24,20 +24,9 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
-      postgrest:
-        image: postgrest/postgrest:v16.6
-        env:
-          # The authenticator password and the schema are set up by scripts/test-db.sh;
-          # PostgREST retries the connection until then.
-          PGRST_DB_URI: postgres://authenticator:test@postgres:5432/postgres
-          PGRST_DB_SCHEMAS: public
-          PGRST_DB_ANON_ROLE: web_anon
-          PGRST_DB_PRE_REQUEST: public.check_bearer_token
-        ports:
-          - 3000:3000
     env:
+      # scripts/test-db.sh starts PostgREST itself, after the schema exists.
       DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
-      NOTES_URL: http://localhost:3000
     steps:
       - uses: actions/checkout@v4
 
