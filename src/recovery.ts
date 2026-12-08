@@ -20,95 +20,13 @@ export function findCaseInsensitivePathConflict(path: string, existingPaths: str
   );
 }
 
-export class CaseInsensitivePathConflictError extends Error {
-  constructor(
-    readonly remotePath: string,
-    readonly localPath: string,
-  ) {
-    super(`Cannot create ${remotePath} because this device already has ${localPath}`);
-    this.name = "CaseInsensitivePathConflictError";
-  }
-}
-
-export class PathGeneration {
-  private values = new Map<string, number>();
-
-  next(path: string): number {
-    const generation = (this.values.get(path) ?? 0) + 1;
-    this.values.set(path, generation);
-    return generation;
-  }
-
-  isCurrent(path: string, generation: number): boolean {
-    return this.values.get(path) === generation;
-  }
-}
-
-/** Prevents vault events emitted by a remote apply from being pushed back to the server. */
-export class RemoteChangeGuard {
-  private paths = new Set<string>();
-
-  has(path: string): boolean {
-    return this.paths.has(path);
-  }
-
-  async run<T>(path: string, task: () => Promise<T>): Promise<T> {
-    this.paths.add(path);
-    try {
-      return await task();
-    } finally {
-      this.paths.delete(path);
-    }
-  }
-}
-
-/** Consumes the one vault event that Obsidian emits after a remote file operation. */
-export class RemoteEventSuppressor {
-  private paths = new Set<string>();
-
-  prepare(path: string): void {
-    this.paths.add(path);
-  }
-
-  consume(path: string): boolean {
-    if (!this.paths.has(path)) return false;
-    this.paths.delete(path);
-    return true;
-  }
-
-  discard(path: string): void {
-    this.paths.delete(path);
-  }
-}
-
-/** Suppresses a delayed create/modify event only while content still matches the pull. */
-export class RemoteContentGuard {
-  private content = new Map<string, string>();
-
-  prepare(path: string, content: string): void {
-    this.content.set(path, content);
-  }
-
-  consumeIfMatching(path: string, content: string): boolean {
-    const expected = this.content.get(path);
-    if (expected === undefined) return false;
-    if (expected === content) return true;
-    this.content.delete(path);
-    return false;
-  }
-
-  discard(path: string): void {
-    this.content.delete(path);
-  }
-}
-
 export function retryDelayMs(failedAttempts: number): number {
   const exponent = Math.max(0, failedAttempts - 1);
   return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** exponent);
 }
 
-export function revisionPageQuery(afterRevision: number, highWaterRevision: number, limit: number): string {
-  return `sync_revision=gt.${afterRevision}&sync_revision=lte.${highWaterRevision}&order=sync_revision.asc&limit=${limit}&select=id,sync_revision,path,content,content_hash,mtime,size,deleted`;
+export function revisionPageQuery(afterRevision: number, highWaterRevision: number, limit: number, columns: string): string {
+  return `sync_revision=gt.${afterRevision}&sync_revision=lte.${highWaterRevision}&order=sync_revision.asc&limit=${limit}&select=${columns}`;
 }
 
 interface RevisionRow {
@@ -129,8 +47,8 @@ export async function collectRevisionPages<T extends RevisionRow>(
     rows.push(...page);
     const nextRevision = page[page.length - 1].syncRevision;
     if (nextRevision <= afterRevision) throw new Error("Revision page did not advance");
+    // No stop on a short page: PostgREST max-rows can cap a page below the limit.
     afterRevision = nextRevision;
-    if (page.length < limit) break;
   }
   return rows;
 }
@@ -146,53 +64,6 @@ export class SerialTaskQueue {
       () => undefined,
     );
     return result;
-  }
-}
-
-export type TaskPriority = "high" | "low";
-
-interface QueuedTask {
-  execute: () => Promise<void>;
-}
-
-/** Runs one task at a time while allowing user edits to pass queued background recovery work. */
-export class PriorityTaskQueue {
-  private high: QueuedTask[] = [];
-  private low: QueuedTask[] = [];
-  private running = false;
-
-  run<T>(task: () => Promise<T>, priority: TaskPriority): Promise<T> {
-    const result = new Promise<T>((resolve, reject) => {
-      const queued: QueuedTask = {
-        execute: async () => {
-          try {
-            resolve(await task());
-          } catch (error) {
-            reject(error instanceof Error ? error : new Error(String(error)));
-          }
-        },
-      };
-      // User-facing vault events are newest-first so a startup burst cannot
-      // delay the note the user just edited behind hundreds of stale events.
-      if (priority === "high") this.high.unshift(queued);
-      else this.low.push(queued);
-    });
-    void this.drain();
-    return result;
-  }
-
-  private async drain(): Promise<void> {
-    if (this.running) return;
-    this.running = true;
-    try {
-      for (;;) {
-        const next = this.high.shift() ?? this.low.shift();
-        if (!next) return;
-        await next.execute();
-      }
-    } finally {
-      this.running = false;
-    }
   }
 }
 
@@ -225,85 +96,52 @@ export class SyncFailureStatus {
   }
 }
 
-export interface WorkResult {
-  shouldSchedule: boolean;
-  delayMs: number;
-  failedAttempts: number;
-  recovered: boolean;
+/**
+ * Runs tasks for one key one at a time. Pull, reconcile and file events all
+ * go through syncPath(), and two of them must never work on the same note at
+ * the same time.
+ */
+export class KeyedLock {
+  private tails = new Map<string, Promise<void>>();
+
+  run<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.tails.get(key) ?? Promise.resolve();
+    const result = previous.then(task, task);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.tails.set(key, tail);
+    void tail.then(() => {
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    });
+    return result;
+  }
 }
 
-/** Tracks dirty paths separately from active writes so edits cannot disappear during an in-flight request. */
-export class SyncWorkQueue {
-  private dirty = new Set<string>();
-  private active = new Set<string>();
-  private failedAttempts = new Map<string, number>();
+/**
+ * Turns pull results into at most one "cannot reach the server" notice per
+ * outage and one notice when it ends. A failed pull alone only logs to the
+ * console, so without this a wrong URL can stop sync for weeks unseen.
+ */
+export class OutageMonitor {
+  private failingSince: number | undefined;
+  private notified = false;
 
-  markDirty(path: string): void {
-    this.dirty.add(path);
-  }
+  constructor(private readonly thresholdMs = 600_000) {}
 
-  begin(path: string): boolean {
-    if (this.active.has(path) || !this.dirty.has(path)) return false;
-    this.dirty.delete(path);
-    this.active.add(path);
-    return true;
-  }
-
-  finish(path: string, success: boolean): WorkResult {
-    this.active.delete(path);
-    const previousFailures = this.failedAttempts.get(path) ?? 0;
-
-    if (success) {
-      this.failedAttempts.delete(path);
-      return {
-        shouldSchedule: this.dirty.has(path),
-        delayMs: 0,
-        failedAttempts: 0,
-        recovered: previousFailures > 0,
-      };
+  record(ok: boolean, now: number): "down" | "up" | undefined {
+    if (ok) {
+      const wasNotified = this.notified;
+      this.failingSince = undefined;
+      this.notified = false;
+      return wasNotified ? "up" : undefined;
     }
-
-    const failures = previousFailures + 1;
-    this.failedAttempts.set(path, failures);
-    this.dirty.add(path);
-    return {
-      shouldSchedule: true,
-      delayMs: retryDelayMs(failures),
-      failedAttempts: failures,
-      recovered: false,
-    };
+    this.failingSince ??= now;
+    if (!this.notified && now - this.failingSince >= this.thresholdMs) {
+      this.notified = true;
+      return "down";
+    }
+    return undefined;
   }
-
-  isDirty(path: string): boolean {
-    return this.dirty.has(path);
-  }
-
-  clear(path: string): void {
-    this.dirty.delete(path);
-    this.active.delete(path);
-    this.failedAttempts.delete(path);
-  }
-}
-
-export interface ReconciliationLocal {
-  contentHash: string;
-  mtime: number;
-}
-
-export interface ReconciliationRemote {
-  contentHash: string;
-  mtime: number;
-  deleted: boolean;
-}
-
-export type ReconciliationAction = "none" | "push" | "pull";
-
-/** Uses modification time only when hashes differ; equal times resolve to the remote row. */
-export function reconciliationAction(
-  local: ReconciliationLocal,
-  remote: ReconciliationRemote | undefined,
-): ReconciliationAction {
-  if (!remote) return "push";
-  if (!remote.deleted && local.contentHash === remote.contentHash) return "none";
-  return local.mtime > remote.mtime ? "push" : "pull";
 }

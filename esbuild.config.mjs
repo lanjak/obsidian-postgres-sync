@@ -1,11 +1,13 @@
 import esbuild from "esbuild";
+import { builtinModules } from "node:module";
 
 const production = process.argv[2] === "production";
 
 const context = await esbuild.context({
   entryPoints: ["src/main.ts"],
   bundle: true,
-  external: ["obsidian", "electron", "@codemirror/*", "@lezer/*"],
+  // Node built-ins are loaded only on desktop (src/node-request.ts).
+  external: ["obsidian", "electron", "@codemirror/*", "@lezer/*", ...builtinModules],
   format: "cjs",
   target: "es2020",
   logLevel: "info",
