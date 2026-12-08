@@ -13,6 +13,7 @@
 --   row is still at the revision the client expects (compare-and-swap).
 -- * app_settings.require_sync_write: when true, any other write to notes
 --   that changes a note fails with HTTP 426.
+-- * note_writer can no longer delete rows from notes. A delete is a tombstone.
 -- * note_versions: the history of each note, used to recover a lost merge
 --   base and to restore an earlier version. Writes from one device within
 --   10 minutes of each other share one version row. Versions older than
@@ -44,14 +45,20 @@ declare
   via_sync_write boolean := coalesce(current_setting('notes.sync_write', true), '') = 'on';
   note_changed boolean;
 begin
+  if not via_sync_write then
+    -- Only rpc/sync_write sets the writer and the rename target. Any other
+    -- write keeps the stored values (an embedding backfill must not change them).
+    if tg_op = 'UPDATE' then
+      new.updated_by := old.updated_by;
+      new.renamed_to := old.renamed_to;
+    else
+      new.updated_by := '';
+      new.renamed_to := null;
+    end if;
+  end if;
   if new.deleted then
     new.content := '';
   else
-    new.renamed_to := null;
-  end if;
-  if not via_sync_write then
-    -- Only rpc/sync_write knows the writer and the rename target.
-    new.updated_by := '';
     new.renamed_to := null;
   end if;
   new.content_hash := case when new.deleted then '' else encode(sha256(convert_to(new.content, 'UTF8')), 'hex') end;
@@ -63,6 +70,11 @@ begin
       or new.renamed_to is distinct from old.renamed_to;
   else
     note_changed := true;
+  end if;
+
+  if note_changed and not via_sync_write then
+    -- The writer of this change is not known.
+    new.updated_by := '';
   end if;
 
   if note_changed and not via_sync_write
@@ -215,6 +227,9 @@ grant execute on function public.sync_write(text, text, boolean, bigint, integer
 grant execute on function public.note_id_for_path(text) to note_writer;
 
 grant select on public.note_versions to note_writer;
+-- A row delete would skip the history and the enforcement, and devices would
+-- not see it. Clients delete a note with a tombstone through rpc/sync_write.
+revoke delete on public.notes from note_writer;
 
 commit;
 

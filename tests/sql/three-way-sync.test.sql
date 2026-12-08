@@ -1,5 +1,5 @@
 -- Database tests for the 0.2.0 migration. Run after sql/schema.sql with
--- psql -v ON_ERROR_STOP=1 (see scripts/test-sql.sh). Each block raises an
+-- psql -v ON_ERROR_STOP=1 (see scripts/test-db.sh). Each block raises an
 -- exception when a check fails.
 
 \set ON_ERROR_STOP on
@@ -132,6 +132,44 @@ begin
 end;
 $$;
 
+-- An update that does not come through sync_write (an embedding backfill)
+-- keeps the rename target and the writer of a tombstone, and its revision.
+do $$
+declare
+  before_rev bigint;
+  r record;
+begin
+  perform sync_write('Moved.md', 'x', false, 1, 1, null, 'rufipc');
+  perform sync_write('Moved.md', '', true, 2, 0, (select sync_revision from notes where path = 'Moved.md'), 'rufipc', 'Moved2.md');
+  before_rev := (select sync_revision from notes where path = 'Moved.md');
+  update notes set embedding = null, mtime = 3 where path = 'Moved.md';
+  select * into r from notes where path = 'Moved.md';
+  if r.renamed_to is distinct from 'Moved2.md' or r.updated_by <> 'rufipc' or r.sync_revision <> before_rev then
+    raise exception 'a non-sync_write update changed a tombstone: % % %', r.renamed_to, r.updated_by, r.sync_revision;
+  end if;
+  -- A blind content change is not credited to the previous writer.
+  perform sync_write('Writer.md', 'x', false, 1, 1, null, 'rufipc');
+  update notes set content = 'blind' where path = 'Writer.md';
+  if (select updated_by from notes where path = 'Writer.md') <> '' then
+    raise exception 'a blind content change kept the previous writer';
+  end if;
+end;
+$$;
+
+-- note_writer cannot delete rows: a delete is a tombstone through sync_write.
+set role note_writer;
+do $$
+begin
+  begin
+    delete from notes where path = 'Writer.md';
+    raise exception 'note_writer could delete a row';
+  exception when insufficient_privilege then
+    null;
+  end;
+end;
+$$;
+reset role;
+
 -- Blind writes work until require_sync_write is set, then fail with PT426.
 set role note_writer;
 update notes set content = 'blind' where path = 'Old.md';
@@ -154,6 +192,7 @@ begin
   end;
   -- Embedding-only updates and sync_write still work.
   update notes set embedding = null where path = 'Old.md';
+  update notes set embedding = null where path = 'Moved.md';
   if sync_write('New.md', 'ok', false, 1, 2, null, 'rufipc') is null then
     raise exception 'sync_write failed while writes are enforced';
   end if;

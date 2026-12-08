@@ -109,7 +109,7 @@ grant web_anon to authenticator;
 grant note_writer to authenticator;
 
 grant usage on schema public to note_writer;
-grant select, insert, update, delete on notes to note_writer;
+grant select, insert, update on notes to note_writer;
 
 -- Set a real login password for the role PostgREST connects as, if your
 -- provisioning doesn't already manage this some other way:
