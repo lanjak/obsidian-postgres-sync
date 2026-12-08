@@ -76,6 +76,11 @@ create index if not exists notes_mtime_idx on notes (mtime);
 create unique index if not exists notes_sync_revision_idx on notes (sync_revision);
 create unique index if not exists notes_path_idx on notes (path);
 
+-- HNSW index for cosine-similarity search (used by search_notes - the plugin
+-- itself never searches, only syncs, but the same table doubles as the vault's
+-- semantic search index).
+create index if not exists notes_embedding_idx on notes using hnsw (embedding vector_cosine_ops);
+
 -- Roles.
 -- web_anon: what PostgREST connects requests as by default. No grants on
 --   table data at all, so a dropped or misconfigured db-pre-request setting
@@ -158,6 +163,22 @@ $$ language plpgsql;
 
 revoke execute on function public.check_bearer_token() from public;
 grant execute on function public.check_bearer_token() to web_anon;
+
+-- Semantic search for tools over PostgREST (see sql/migrations/0.2.0-search-notes.sql).
+create or replace function public.search_notes(query_embedding vector(768), match_count integer default 10)
+returns table (id uuid, path text, content text, content_hash text, mtime bigint, size integer, deleted boolean, score double precision)
+language sql stable
+as $$
+  select n.id, n.path, n.content, n.content_hash, n.mtime, n.size, n.deleted,
+         1 - (n.embedding <=> query_embedding) as score
+  from public.notes n
+  where not n.deleted and n.embedding is not null
+  order by n.embedding <=> query_embedding
+  limit least(greatest(coalesce(match_count, 10), 1), 100)
+$$;
+
+revoke execute on function public.search_notes(vector, integer) from public;
+grant execute on function public.search_notes(vector, integer) to note_writer;
 
 -- Postgres Sync 0.2.0 objects. psql runs this file relative to this one.
 \ir migrations/0.2.0-three-way-sync.sql
