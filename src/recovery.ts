@@ -47,8 +47,8 @@ export async function collectRevisionPages<T extends RevisionRow>(
     rows.push(...page);
     const nextRevision = page[page.length - 1].syncRevision;
     if (nextRevision <= afterRevision) throw new Error("Revision page did not advance");
+    // No stop on a short page: PostgREST max-rows can cap a page below the limit.
     afterRevision = nextRevision;
-    if (page.length < limit) break;
   }
   return rows;
 }

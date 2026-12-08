@@ -27,7 +27,7 @@ Obsidian Sync, CouchDB, Syncthing - none of that is needed. This plugin talks to
 
    The plugin sends its key as an `X-Api-Key` header, not `Authorization` - PostgREST reserves `Authorization` for its own JWT handling, so a custom header is what `check_bearer_token()` actually checks.
 
-   Don't set PostgREST's `max-rows` below 1000, or the plugin's pull (which pages in batches of up to 1000) will silently stop early.
+   The plugin reads changes in pages and continues until it has all rows, so any PostgREST `max-rows` value works. A low value only adds requests.
 
 `sql/schema.sql` runs the migration files in `sql/migrations/` with the psql `\ir` command, so run it with `psql`.
 
@@ -60,7 +60,7 @@ curl -X POST "$POSTGREST_URL/rpc/sync_write" -H "X-Api-Key: $KEY" -H "Content-Ty
        "p_expected_revision": 123, "p_updated_by": "my-script"}'
 ```
 
-The function returns the new `sync_revision`. It returns `null` and changes nothing when the row is not at `p_expected_revision` any more. Read the row again, apply your change to the new content, and try again. Use `null` for `p_expected_revision` to create a note; the call returns `null` if the path exists. The database computes `content_hash` and the row id.
+The function returns the new `sync_revision`. It returns `null` and changes nothing when the row is not at `p_expected_revision` any more. Read the row again, apply your change to the new content, and try again. Use `null` for `p_expected_revision` to create a note; the call returns `null` if the path exists. The database computes `content_hash` and the row id. To delete a note, write a tombstone with `"p_deleted": true`. The `note_writer` role cannot delete rows, because the devices would not see a deleted row.
 
 ## Install the plugin
 
@@ -91,12 +91,16 @@ Each device keeps a base for each note: the version that the device and the serv
 
 - Only the local file changed: the plugin uploads it.
 - Only the server row changed: the plugin writes it to the local file.
-- Both changed: the plugin merges the two versions line by line against the base. Frontmatter merges key by key; when both sides changed the same key, the local value stays.
+- Both changed: the plugin merges the two versions line by line against the base. When both sides added lines at the same place (for example two appends to a journal), the note keeps both, the local lines first.
+- Frontmatter merges key by key. Lists (`tags: [a, b]` or one `- item` per line) merge item by item. When both sides changed the same one-line value, the local value stays. Other overlapping changes to one key give a conflict copy.
 - Both changed the same lines: the local text stays in the note. The other version goes into a new note next to it, for example `Plan (conflict, rufipc, 2026-12-08 0940).md`, and Obsidian shows a notice. The plugin does not make a conflict copy of a conflict copy; it puts both versions in the copy between `<<<<<<<` and `>>>>>>>` lines.
 - A note was edited on one device and deleted on another: the edit stays and the note comes back.
 - A note was renamed on one device and edited on another: the edit goes to the new path.
+- The note is open in an editor that has text not yet saved to the file: the plugin does not change, move or delete the file. Obsidian saves the text about 2 seconds later, the plugin merges it, and the next pull tries again.
 
 Every upload uses compare-and-swap: the server writes the note only if it still has the revision that the plugin read. If another device wrote first, the plugin reads the note again and decides again.
+
+When the plugin cannot reach the server for 10 minutes, or cannot send changes for 10 minutes (for example because the embedding server is down), Obsidian shows a notice that stays until you close it. Local edits are kept and sent when the problem is fixed.
 
 The bases are in the device's IndexedDB, not in `data.json`. A copied vault folder has no bases. On its first sync, a note that is the same on both sides gets a base. A note that is an older version from the server history gets the newer version. Any other difference gives a conflict copy.
 

@@ -1,4 +1,4 @@
-import { Notice, TFile, TFolder, type App } from "obsidian";
+import { MarkdownView, Notice, TFile, TFolder, type App } from "obsidian";
 import type PostgresSyncPlugin from "./main";
 import { BaseStore, IndexedDbBaseStorage } from "./base-store";
 import { SyncCore, type LocalFiles } from "./engine";
@@ -65,6 +65,18 @@ export class ObsidianFiles implements LocalFiles {
     );
   }
 
+  async hasUnsavedEdit(path: string): Promise<boolean> {
+    const file = this.file(path);
+    if (!file) return false;
+    const views = this.app.workspace
+      .getLeavesOfType("markdown")
+      .map((leaf) => leaf.view)
+      .filter((view): view is MarkdownView => view instanceof MarkdownView && view.file?.path === path);
+    if (views.length === 0) return false;
+    const onDisk = normaliseEol(await this.app.vault.read(file));
+    return views.some((view) => normaliseEol(view.editor.getValue()) !== onDisk);
+  }
+
   private file(path: string): TFile | undefined {
     const file = this.app.vault.getAbstractFileByPath(path);
     return file instanceof TFile ? file : undefined;
@@ -82,6 +94,10 @@ export class ObsidianFiles implements LocalFiles {
   }
 }
 
+function normaliseEol(text: string): string {
+  return text.replace(/\r\n/g, "\n");
+}
+
 /** Connects the sync core to Obsidian: vault events, timers, notices and retries. */
 export class SyncEngine {
   private core: SyncCore | undefined;
@@ -92,6 +108,8 @@ export class SyncEngine {
   private readonly failedAttempts = new Map<string, number>();
   private readonly failureStatus = new SyncFailureStatus();
   private readonly outage = new OutageMonitor();
+  /** Pulls can work while every write fails (for example the embedding server is down). */
+  private readonly writeOutage = new OutageMonitor();
   private readonly edits = new SerialTaskQueue();
   private readonly maintenance = new SerialTaskQueue();
   private pendingDeletes = new Set<string>();
@@ -152,6 +170,7 @@ export class SyncEngine {
       notify: (message) => new Notice(message, 15_000),
       hasPendingLocalEdit: (path) => this.editTimers.has(path) || this.activeEdits.has(path),
       log: (message, error) => (error === undefined ? console.warn(message) : console.error(message, error)),
+      writeOutcome: (ok, error) => this.writeWorked(ok, error),
     });
     this.running = true;
     this.serverReachable(true);
@@ -198,6 +217,16 @@ export class SyncEngine {
       new Notice(`Postgres sync cannot reach the server and has not synced for 10 minutes. Check the PostgREST URL and the network. Error: ${reason}`, 0);
     } else if (change === "up") {
       new Notice("Postgres sync reached the server again.", 5_000);
+    }
+  }
+
+  private writeWorked(ok: boolean, error?: unknown): void {
+    const change = this.writeOutage.record(ok, Date.now());
+    if (change === "down") {
+      const reason = error instanceof Error ? error.message : String(error);
+      new Notice(`Postgres sync has not been able to send changes to the server for 10 minutes. Local edits are kept and sent when this is fixed. Error: ${reason}`, 0);
+    } else if (change === "up") {
+      new Notice("Postgres sync is sending changes to the server again.", 5_000);
     }
   }
 
@@ -281,6 +310,7 @@ export class SyncEngine {
           this.editSucceeded(path);
         } catch (error) {
           console.error("postgres-sync: push failed for", path, error);
+          this.writeWorked(false, error);
           this.editFailed(path);
         } finally {
           this.activeEdits.delete(path);

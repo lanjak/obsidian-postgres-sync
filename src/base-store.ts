@@ -15,6 +15,12 @@ export interface BaseRecord {
   content: string;
   /** Set when this device renamed the file away from this path and the server does not know yet. */
   renamedTo?: string;
+  /**
+   * The mtime and size of the local file when it last held this content. A
+   * file with the same mtime and size is not read and hashed again at start.
+   */
+  localMtime?: number;
+  localSize?: number;
 }
 
 export interface BaseStorage {
@@ -53,26 +59,28 @@ export class BaseStore {
     return this.cursorValue;
   }
 
+  // Storage first: when a write to IndexedDB fails, memory still holds the old
+  // state, so this session and the next start see the same base.
   async set(record: BaseRecord): Promise<void> {
-    this.records.set(record.path, record);
     await this.storage.put(record);
+    this.records.set(record.path, record);
   }
 
   async remove(path: string): Promise<void> {
-    this.records.delete(path);
     await this.storage.delete(path);
+    this.records.delete(path);
   }
 
   async setCursor(cursor: number): Promise<void> {
-    this.cursorValue = cursor;
     await this.storage.setCursor(cursor);
+    this.cursorValue = cursor;
   }
 
   /** Forget every base and the cursor: the next reconcile treats every note as new to this device. */
   async reset(): Promise<void> {
+    await this.storage.clear();
     this.records.clear();
     this.cursorValue = 0;
-    await this.storage.clear();
   }
 }
 

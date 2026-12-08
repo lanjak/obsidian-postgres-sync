@@ -155,3 +155,12 @@ test("a server outage gives one notice after the threshold and one when it ends"
   assert.equal(monitor.record(true, 960_000), undefined);
   assert.equal(monitor.record(false, 1_000_000), undefined);
 });
+
+test("a page cut short by PostgREST max-rows does not end the scan", async () => {
+  const rows = Array.from({ length: 250 }, (_, i) => ({ syncRevision: i + 1 }));
+  // The server returns at most 100 rows, whatever limit the client asks for.
+  const fetchPage = async (after: number, high: number, limit: number) =>
+    rows.filter((row) => row.syncRevision > after && row.syncRevision <= high).slice(0, Math.min(limit, 100));
+  const all = await collectRevisionPages(0, 250, 1000, fetchPage);
+  assert.equal(all.length, 250);
+});

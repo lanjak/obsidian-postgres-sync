@@ -33,6 +33,53 @@ test("edits on adjacent lines conflict, as in git and diff3", () => {
   assert.equal(mergeNote("a\nb\n", "a1\nb\n", "a\nb2\n").clean, false);
 });
 
+test("lines that both sides add at the same place are both kept, local first", () => {
+  const base = "# Journal\n- 09:00 coffee\n";
+  const local = "# Journal\n- 09:00 coffee\n- 10:00 typed by hand\n";
+  const remote = "# Journal\n- 09:00 coffee\n- 10:01 appended by notes-axi\n";
+  assert.deepEqual(mergeNote(base, local, remote), {
+    clean: true,
+    text: "# Journal\n- 09:00 coffee\n- 10:00 typed by hand\n- 10:01 appended by notes-axi\n",
+  });
+});
+
+test("an insertion next to a changed line still conflicts", () => {
+  assert.equal(mergeNote("a\nb\n", "a\nb changed\n", "a\nb\nnew\n").clean, false);
+  assert.equal(mergeNote("a\nb\n", "a\nX\n", "a\nY\nnew\n").clean, false);
+});
+
+test("a flow list in frontmatter merges item by item", () => {
+  const base = "---\ntags: [x]\n---\nbody\n";
+  const local = "---\ntags: [x, local]\n---\nbody\n";
+  const remote = "---\ntags: [x, remote]\n---\nbody\n";
+  assert.deepEqual(mergeNote(base, local, remote), { clean: true, text: "---\ntags: [x, local, remote]\n---\nbody\n" });
+});
+
+test("an item removed on one side of a flow list stays removed", () => {
+  const base = "---\ntags: [a, b, c]\n---\n";
+  const local = "---\ntags: [a, c, d]\n---\n";
+  const remote = "---\ntags: [a, b, c, e]\n---\n";
+  assert.deepEqual(mergeNote(base, local, remote), { clean: true, text: "---\ntags: [a, c, d, e]\n---\n" });
+});
+
+test("a block list in frontmatter keeps the additions of both sides", () => {
+  const base = "---\ntags:\n  - x\n---\nbody\n";
+  const local = "---\ntags:\n  - x\n  - local\n---\nbody\n";
+  const remote = "---\ntags:\n  - x\n  - remote\n---\nbody\n";
+  assert.deepEqual(mergeNote(base, local, remote), { clean: true, text: "---\ntags:\n  - x\n  - local\n  - remote\n---\nbody\n" });
+});
+
+test("overlapping changes to a multi-line value give a conflict, not a silent pick", () => {
+  const base = "---\nnote: |\n  one\n---\nbody\n";
+  const local = "---\nnote: |\n  ONE\n---\nbody\n";
+  const remote = "---\nnote: |\n  uno\n---\nbody\n";
+  assert.equal(mergeNote(base, local, remote).clean, false);
+});
+
+test("a key deleted on one side and changed on the other gives a conflict", () => {
+  assert.equal(mergeNote("---\na: 1\nb: 2\n---\n", "---\na: 1\n---\n", "---\na: 1\nb: 3\n---\n").clean, false);
+});
+
 test("frontmatter keys merge one by one, and the local value wins on the same key", () => {
   const base = "---\ntitle: Plan\nmodified: 1\n---\nbody\n";
   const local = "---\ntitle: Plan\nmodified: 2\n---\nbody local\n";

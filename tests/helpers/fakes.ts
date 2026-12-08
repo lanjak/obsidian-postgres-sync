@@ -6,7 +6,7 @@ import type { RemoteNote } from "../../src/postgrest";
 /** The notes table and rpc/sync_write, with the same compare-and-swap rule as the database. */
 export class FakeServer implements NotesServer {
   rows = new Map<string, RemoteNote & { content: string }>();
-  versions: Array<{ path: string; hash: string; revision: number; deleted: boolean }> = [];
+  versions: Array<{ path: string; hash: string; revision: number; deleted: boolean; updatedBy: string }> = [];
   revision = 0;
   writes = 0;
 
@@ -45,6 +45,17 @@ export class FakeServer implements NotesServer {
     return found ? { syncRevision: found.revision } : undefined;
   }
 
+  /** Like the 0.2.0 migration: history starts with the current state of each note. */
+  migrate(): void {
+    this.versions = [...this.rows.values()].map((row) => ({
+      path: row.path,
+      hash: row.contentHash,
+      revision: row.syncRevision,
+      deleted: row.deleted,
+      updatedBy: row.updatedBy,
+    }));
+  }
+
   /** A write that ignores revisions, like an old client before enforcement. */
   async blindWrite(path: string, content: string, deleted = false): Promise<number> {
     return this.store(path, deleted ? "" : content, deleted, 0, "", null);
@@ -64,7 +75,15 @@ export class FakeServer implements NotesServer {
       updatedBy,
       content,
     });
-    this.versions.push({ path, hash, revision: this.revision, deleted });
+    // Like record_note_version(): writes from one device in a row share one version
+    // (the database also needs them within 10 minutes; the fake has no clock).
+    const latest = [...this.versions].reverse().find((version) => version.path === path);
+    if (latest && updatedBy !== "" && latest.updatedBy === updatedBy && !latest.deleted && !deleted) {
+      latest.hash = hash;
+      latest.revision = this.revision;
+    } else {
+      this.versions.push({ path, hash, revision: this.revision, deleted, updatedBy });
+    }
     return this.revision;
   }
 }
@@ -73,6 +92,8 @@ export class FakeServer implements NotesServer {
 export class MemoryFiles implements LocalFiles {
   files = new Map<string, { content: string; mtime: number }>();
   trashed: string[] = [];
+  /** Editor text not yet saved to the file, by path. */
+  unsaved = new Map<string, string>();
   /** Content a user "types" during the next replaceIfUnchanged, to test a write racing an edit. */
   typeDuringNextWrite: string | undefined;
 
@@ -127,6 +148,11 @@ export class MemoryFiles implements LocalFiles {
     this.files.set(to, { ...file });
   }
 
+  async hasUnsavedEdit(path: string): Promise<boolean> {
+    const text = this.unsaved.get(path);
+    return text !== undefined && text !== this.files.get(path)?.content;
+  }
+
   caseConflict(path: string): string | undefined {
     if (!this.caseInsensitive) return undefined;
     const folded = path.toLowerCase();
@@ -142,6 +168,8 @@ export interface Device {
   notices: string[];
   errors: string[];
   embeds: number;
+  /** Write outcomes reported to the hook, in order. */
+  outcomes: boolean[];
   /** Local edit followed by the debounced push. */
   edit(path: string, content: string): Promise<void>;
   remove(path: string): Promise<void>;
@@ -163,6 +191,7 @@ export async function device(
     notices: [],
     errors: [],
     embeds: 0,
+    outcomes: [],
     core: undefined as unknown as SyncCore,
     async edit(path, content) {
       files.write(path, content);
@@ -186,6 +215,7 @@ export async function device(
     notify: (message) => result.notices.push(message),
     hasPendingLocalEdit: () => false,
     log: (message) => result.errors.push(message),
+    writeOutcome: (ok) => result.outcomes.push(ok),
   });
   return result;
 }

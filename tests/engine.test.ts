@@ -252,7 +252,8 @@ test("a few remote deletes are applied without asking", async () => {
 
 test("upgrade: a device without bases fast-forwards notes it has an older known version of", async () => {
   const server = new FakeServer();
-  // History as an old client left it: v1, then v2 from another device.
+  server.migrate();
+  // An old client still writes after the migration: v1, then v2.
   await server.blindWrite("Plan.md", "v1\n");
   await server.blindWrite("Plan.md", "v2\n");
   await server.blindWrite("Same.md", "same\n");
@@ -267,6 +268,24 @@ test("upgrade: a device without bases fast-forwards notes it has an older known 
   assert.equal(server.rows.get("LocalOnly.md")?.content, "only here\n");
   assert.deepEqual(fresh.files.list().filter(isConflictCopyPath), []);
   assert.equal(fresh.bases.size, 3);
+});
+
+test("upgrade: a device that is behind on history from before the migration gets a conflict copy, not a lost edit", async () => {
+  const server = new FakeServer();
+  await server.blindWrite("Plan.md", "v1\n");
+  await server.blindWrite("Plan.md", "v2\n");
+  server.migrate();
+  const fresh = await device("rufiwork", server);
+  fresh.files.write("Plan.md", "v1\n");
+  await fresh.core.reconcilePass();
+  await fresh.core.reconcilePass();
+
+  // The history does not know v1, so this device cannot prove that it did not edit the note.
+  // The README tells users to let every device catch up on 0.1.x before the upgrade.
+  assert.equal(await content(fresh, "Plan.md"), "v1\n");
+  const copies = fresh.files.list().filter(isConflictCopyPath);
+  assert.equal(copies.length, 1);
+  assert.equal(await content(fresh, copies[0]), "v2\n");
 });
 
 test("upgrade: a local edit with no known base gets a conflict copy, never a silent overwrite", async () => {
@@ -344,4 +363,168 @@ test("an external write that changed nothing but the revision does not touch the
   await server.blindWrite("Plan.md", "same\n");
   await b.core.pullPass();
   assert.equal(b.files.files.get("Plan.md")!.mtime, 42);
+});
+
+test("a note renamed twice before the first rename reached the server is one note at the last path", async () => {
+  const { server, a, b } = await twoDevices();
+  await a.edit("P.md", "text\n");
+  await settle(server, [a, b]);
+  // A is offline for both renames: the first sync of P happens after the second rename.
+  await a.files.rename("P.md", "Q.md");
+  await a.bases.set({ ...a.bases.get("P.md")!, renamedTo: "Q.md" });
+  await a.rename("Q.md", "R.md");
+  await settle(server, [a, b]);
+
+  for (const d of [a, b]) {
+    assert.deepEqual(d.files.list().sort(), ["R.md"], d.name);
+    assert.equal(await content(d, "R.md"), "text\n");
+  }
+  assert.equal(server.rows.get("P.md")?.renamedTo, "R.md");
+  assert.equal(server.rows.has("Q.md"), false);
+});
+
+test("a note renamed and then deleted before the rename reached the server stays deleted", async () => {
+  const { server, a, b } = await twoDevices();
+  await a.edit("P.md", "text\n");
+  await settle(server, [a, b]);
+  await a.files.rename("P.md", "Q.md");
+  await a.bases.set({ ...a.bases.get("P.md")!, renamedTo: "Q.md" });
+  await a.remove("Q.md");
+  await a.core.localDeletes(["P.md"]);
+  await settle(server, [a, b]);
+
+  for (const d of [a, b]) assert.deepEqual(d.files.list(), [], d.name);
+  assert.equal(server.rows.get("P.md")?.deleted, true);
+  assert.equal(server.rows.get("P.md")?.renamedTo, null);
+});
+
+test("a note renamed back to its old path is not a rename", async () => {
+  const { server, a, b } = await twoDevices();
+  await a.edit("P.md", "text\n");
+  await settle(server, [a, b]);
+  await a.files.rename("P.md", "Q.md");
+  await a.bases.set({ ...a.bases.get("P.md")!, renamedTo: "Q.md" });
+  await a.rename("Q.md", "P.md");
+  await settle(server, [a, b]);
+  for (const d of [a, b]) assert.deepEqual(d.files.list(), ["P.md"], d.name);
+  assert.equal(server.rows.get("P.md")?.deleted, false);
+});
+
+test("a pull row older than this device's own newer write does not revert the file", async () => {
+  const { server, a, b } = await twoDevices();
+  await a.edit("Plan.md", "one\n");
+  await settle(server, [a, b]);
+  await b.edit("Plan.md", "one\nfrom b\n");
+  // A's pull read the page with B's row; then A pushes an edit before the pull reaches the row.
+  const page = await server.changedSince(a.bases.cursor, true);
+  await a.edit("Plan.md", "zero\none\n");
+  const stale = page.rows.find((row) => row.path === "Plan.md")!;
+  assert.ok(stale.syncRevision < a.bases.get("Plan.md")!.revision);
+  await a.core.syncPath("Plan.md", { remote: stale });
+
+  assert.equal(await content(a, "Plan.md"), "zero\none\nfrom b\n");
+});
+
+test("a failed base write leaves memory and storage the same, so the next pass does not push a removed note back", async () => {
+  const server = new FakeServer();
+  const storage = new MemoryBaseStorage();
+  const a = await device("rufipc", server, { storage });
+  const b = await device("rufiwork", server);
+  await a.edit("Plan.md", "one\n");
+  await settle(server, [a, b]);
+  await b.remove("Plan.md");
+  await settle(server, [b]);
+
+  const put = storage.put.bind(storage);
+  storage.put = async () => {
+    throw new Error("IndexedDB quota");
+  };
+  await a.core.pullPass();
+  storage.put = put;
+  await a.core.pullPass();
+  await a.core.reconcilePass();
+
+  assert.equal(server.rows.get("Plan.md")?.deleted, true);
+  assert.deepEqual(a.files.list(), []);
+  assert.equal(storage.records.get("Plan.md")?.deleted, true);
+});
+
+test("after a restart, files that match their base are not read again", async () => {
+  const server = new FakeServer();
+  const storage = new MemoryBaseStorage();
+  const a = await device("rufipc", server, { storage });
+  await a.edit("One.md", "one\n");
+  const b = await device("rufiwork", server);
+  await b.edit("Two.md", "two\n");
+  await a.core.pullPass();
+  await a.core.reconcilePass();
+
+  const restarted = await device("rufipc", server, { storage });
+  restarted.files.files = new Map(a.files.files);
+  let reads = 0;
+  const read = restarted.files.read.bind(restarted.files);
+  restarted.files.read = async (path) => {
+    reads += 1;
+    return read(path);
+  };
+  await restarted.core.reconcilePass();
+  assert.equal(reads, 0);
+
+  // A changed file is still seen.
+  restarted.files.write("One.md", "one\nchanged\n");
+  await restarted.core.reconcilePass();
+  assert.equal(server.rows.get("One.md")?.content, "one\nchanged\n");
+});
+
+test("write failures and successes reach the write-outcome hook", async () => {
+  const server = new FakeServer();
+  const a = await device("rufipc", server);
+  await a.edit("Plan.md", "one\n");
+  assert.deepEqual(a.outcomes, [true]);
+  const syncWrite = server.syncWrite.bind(server);
+  server.syncWrite = async () => {
+    throw new Error("embedding server is down");
+  };
+  // A different size: a file with the same mtime and size counts as unchanged without a file event.
+  a.files.write("Plan.md", "two, longer\n");
+  await a.core.reconcilePass();
+  assert.deepEqual(a.outcomes, [true, false]);
+  server.syncWrite = syncWrite;
+  await a.core.pullPass();
+  assert.deepEqual(a.outcomes, [true, false, true]);
+});
+
+test("a pull waits while the editor holds unsaved text, then the save merges both edits", async () => {
+  const { server, a, b } = await twoDevices();
+  await a.edit("Plan.md", "one\ntwo\nthree\n");
+  await settle(server, [a, b]);
+  await a.edit("Plan.md", "one A\ntwo\nthree\n");
+
+  // B types; the editor saves about 2 seconds later.
+  b.files.unsaved.set("Plan.md", "one\ntwo\nthree B\n");
+  await b.core.pullPass();
+  assert.equal(await content(b, "Plan.md"), "one\ntwo\nthree\n");
+
+  b.files.unsaved.delete("Plan.md");
+  await b.edit("Plan.md", "one\ntwo\nthree B\n");
+  await settle(server, [a, b]);
+  for (const d of [a, b]) assert.equal(await content(d, "Plan.md"), "one A\ntwo\nthree B\n", d.name);
+});
+
+test("a remote delete does not trash a note with unsaved editor text", async () => {
+  const { server, a, b } = await twoDevices();
+  await a.edit("Plan.md", "one\n");
+  await settle(server, [a, b]);
+  await a.remove("Plan.md");
+  await settle(server, [a]);
+
+  b.files.unsaved.set("Plan.md", "one\nstill typing\n");
+  await b.core.pullPass();
+  assert.deepEqual(b.files.list(), ["Plan.md"]);
+
+  b.files.unsaved.delete("Plan.md");
+  await b.edit("Plan.md", "one\nstill typing\n");
+  await settle(server, [a, b]);
+  assert.equal(server.rows.get("Plan.md")?.deleted, false);
+  assert.equal(await content(a, "Plan.md"), "one\nstill typing\n");
 });

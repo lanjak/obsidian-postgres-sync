@@ -70,6 +70,20 @@ test("sync_write creates once, updates only at the expected revision, and stores
   assert.equal(await api.getVersionContent(versions[0].versionId), "two");
 });
 
+test("two writes at the same expected revision: exactly one wins", { skip }, async () => {
+  const created = await api.syncWrite({ path: "it/race.md", content: "base", deleted: false, mtime: 1, size: 4, expectedRevision: null, updatedBy: "it" });
+  const results = await Promise.all(
+    ["one", "two", "three", "four"].map((content) =>
+      api.syncWrite({ path: "it/race.md", content, deleted: false, mtime: 2, size: content.length, expectedRevision: created, updatedBy: "it" }),
+    ),
+  );
+  assert.equal(results.filter((revision) => revision !== null).length, 1);
+  const creates = await Promise.all(
+    [1, 2, 3].map(() => api.syncWrite({ path: "it/race-new.md", content: "x", deleted: false, mtime: 1, size: 1, expectedRevision: null, updatedBy: "it" })),
+  );
+  assert.equal(creates.filter((revision) => revision !== null).length, 1);
+});
+
 test("a tombstone keeps the rename target", { skip }, async () => {
   const created = await api.syncWrite({ path: "it/old.md", content: "x", deleted: false, mtime: 1, size: 1, expectedRevision: null, updatedBy: "it" });
   await api.syncWrite({ path: "it/old.md", content: "", deleted: true, mtime: 2, size: 0, expectedRevision: created, updatedBy: "it", renamedTo: "it/new.md" });

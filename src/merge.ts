@@ -8,9 +8,13 @@ export type MergeResult =
 
 /**
  * Three-way merge of a Markdown note, line by line. Line endings follow the
- * local file. YAML frontmatter is merged key by key, and when both sides
- * changed the same key the local value wins, so a plugin that stamps a
- * "modified:" key on every save does not cause a conflict.
+ * local file. Lines that both sides inserted at the same place are kept, the
+ * local lines first, so two appends to a journal do not conflict.
+ *
+ * YAML frontmatter is merged key by key. Lists (`[a, b]` or one `- item` per
+ * line) merge item by item. When both sides changed the same single-line
+ * value, the local value wins, so a plugin that stamps a "modified:" key on
+ * every save does not cause a conflict.
  */
 export function mergeNote(base: string, local: string, remote: string): MergeResult {
   const eol = local.includes("\r\n") ? "\r\n" : "\n";
@@ -54,6 +58,10 @@ function mergeLines(base: string, local: string, remote: string): MergeResult {
     if (region.ok) {
       merged.push(...region.ok);
       marked.push(...region.ok);
+    } else if (region.conflict.o.length === 0) {
+      // Both sides inserted lines at the same place and removed nothing: keep both.
+      merged.push(...region.conflict.a, ...region.conflict.b);
+      marked.push(...region.conflict.a, ...region.conflict.b);
     } else {
       clean = false;
       marked.push("<<<<<<< this device", ...region.conflict.a, "=======", ...region.conflict.b, ">>>>>>> other device");
@@ -123,10 +131,51 @@ function mergeFrontmatter(base: string, local: string, remote: string): string |
     if (lv === rv) chosen = lv;
     else if (lv === bv) chosen = rv;
     else if (rv === bv) chosen = lv;
-    else chosen = lv ?? rv;
+    else {
+      const both = mergeValue(key, bv, lv, rv);
+      if (both === null) return undefined;
+      chosen = both;
+    }
     if (chosen !== undefined) out.push(chosen);
   }
   return out.length === 0 ? "---\n---\n" : `---\n${out.join("\n")}\n---\n`;
+}
+
+/**
+ * One key that both sides changed in different ways. Lists merge item by item.
+ * A single-line value takes the local value. Other multi-line values merge
+ * line by line. Null means the change overlaps, and the caller merges the
+ * whole note instead (which gives a conflict copy).
+ */
+function mergeValue(key: string, base: string | undefined, local: string | undefined, remote: string | undefined): string | undefined | null {
+  // A key deleted on one side and changed on the other.
+  if (local === undefined || remote === undefined) return null;
+  const [b, l, r] = [base, local, remote].map((value) => (value === undefined ? undefined : flowList(value)));
+  if (l && r && (b || base === undefined)) {
+    return `${key}: [${mergeItems(b ?? [], l, r).join(", ")}]`;
+  }
+  if (!local.includes("\n") && !remote.includes("\n")) return local;
+  const lines = mergeLines(base ?? `${key}:`, local, remote);
+  return lines.clean ? lines.text : null;
+}
+
+/** The items of a one-line flow list such as `tags: [a, "b c"]`. Undefined for any other value. */
+function flowList(value: string): string[] | undefined {
+  const match = /^[^:]*:\s*\[(.*)\]\s*$/.exec(value);
+  if (!match || value.includes("\n")) return undefined;
+  const inner = match[1].trim();
+  if (inner === "") return [];
+  // Commas or brackets inside quotes or nested lists need a real YAML parser.
+  if (/[[\]{}]/.test(inner) || (/["']/.test(inner) && /["'][^"']*,[^"']*["']/.test(inner))) return undefined;
+  return inner.split(",").map((item) => item.trim());
+}
+
+/** Local order first, then the remote additions; an item removed on either side is removed. */
+function mergeItems(base: string[], local: string[], remote: string[]): string[] {
+  const removedRemotely = new Set(base.filter((item) => !remote.includes(item)));
+  const out = local.filter((item) => !removedRemotely.has(item));
+  for (const item of remote) if (!base.includes(item) && !out.includes(item)) out.push(item);
+  return out;
 }
 
 const CONFLICT_SUFFIX = / \(conflict, [^()]*, \d{4}-\d{2}-\d{2} \d{4}\)( \d+)?\.md$/;

@@ -22,6 +22,8 @@ export interface LocalFiles {
   rename(from: string, to: string): Promise<void>;
   /** An existing file whose path differs from `path` only by letter case. */
   caseConflict(path: string): string | undefined;
+  /** True when the note is open in an editor that holds text not yet saved to the file. */
+  hasUnsavedEdit(path: string): Promise<boolean>;
 }
 
 export interface EngineHooks {
@@ -31,6 +33,8 @@ export interface EngineHooks {
   /** True while a local edit of the path waits for its push. A pull leaves such a note to that push, which merges. */
   hasPendingLocalEdit(path: string): boolean;
   log(message: string, error?: unknown): void;
+  /** A server write succeeded (ok) or a sync of a path failed. Feeds the notice for a sync that keeps failing. */
+  writeOutcome(ok: boolean, error?: unknown): void;
 }
 
 /** Deletes found during one pass. They go through a DeleteGuard together at the end of the pass. */
@@ -153,15 +157,31 @@ export class SyncCore {
       await this.locks.run(oldPath, async () => {
         const base = this.bases.get(oldPath);
         if (base && !base.deleted && !base.renamedTo && (await this.files.read(oldPath)) === undefined) {
-          await this.bases.set({ ...base, renamedTo: newPath });
+          await this.setBase({ ...base, renamedTo: newPath });
         }
       });
+      await this.repointRenames(oldPath, newPath);
       await this.syncPathSafely(oldPath, {});
       await this.syncPathSafely(newPath, { localEvent: true });
     } else if (isSyncablePath(oldPath)) {
       await this.localDeletes([oldPath]);
     } else if (isSyncablePath(newPath)) {
       await this.syncPathSafely(newPath, { localEvent: true });
+    }
+  }
+
+  /**
+   * A note renamed again (P to Q, then Q to R) before the first rename reached
+   * the server: the tombstone of P must point to R. A note renamed back to its
+   * old path is not a rename any more.
+   */
+  private async repointRenames(oldPath: string, newPath: string): Promise<void> {
+    for (const path of this.bases.paths()) {
+      if (this.bases.get(path)?.renamedTo !== oldPath) continue;
+      await this.locks.run(path, async () => {
+        const base = this.bases.get(path);
+        if (base?.renamedTo === oldPath) await this.setBase({ ...base, renamedTo: path === newPath ? undefined : newPath });
+      });
     }
   }
 
@@ -220,6 +240,7 @@ export class SyncCore {
     } catch (error) {
       this.retryPaths.add(path);
       this.hooks.log(`postgres-sync: sync failed for ${path}`, error);
+      this.hooks.writeOutcome(false, error);
     }
   }
 
@@ -255,6 +276,8 @@ export class SyncCore {
       let local = await this.readLocal(path, Boolean(options.localEvent));
       const base = this.bases.get(path);
       if (options.localEvent && round === 0 && matchesBase(local, base)) return;
+      // A row read before this device's own newer write (a pull page fetched earlier): read it again.
+      if (remote && base && remote.syncRevision < base.revision) remote = undefined;
       if (remote === undefined) remote = (await this.api.getNote(path)) ?? null;
 
       let decision = decide(local, base, remote ? remoteState(remote) : undefined, { baseLookupDone });
@@ -293,12 +316,12 @@ export class SyncCore {
         await this.bases.remove(path);
         return DONE;
       case "adopt":
-        await this.bases.set(baseFromRemote(must(remote), local.content));
+        await this.setBase(baseFromRemote(must(remote), local.content));
         return DONE;
       case "lookupBase": {
         const found = await this.api.findVersionByHash(path, local.hash);
         if (found) {
-          await this.bases.set({ path, revision: found.syncRevision, hash: local.hash, deleted: false, content: must(local.content) });
+          await this.setBase({ path, revision: found.syncRevision, hash: local.hash, deleted: false, content: must(local.content) });
           return { next: "again", remote };
         }
         return { next: "again", remote, baseLookupDone: true };
@@ -336,13 +359,16 @@ export class SyncCore {
       embedding,
     });
     if (revision === null) return { next: "again", remote: undefined };
-    await this.bases.set({ path, revision, hash: local.hash, deleted: false, content });
+    this.hooks.writeOutcome(true);
+    await this.setBase({ path, revision, hash: local.hash, deleted: false, content });
     return DONE;
   }
 
   private async pushDelete(path: string, base: BaseRecord, expected: number, options: SyncOptions): Promise<Step> {
+    // A file renamed and then deleted before the rename reached the server is a plain delete.
+    const renamedTo = base.renamedTo && this.files.stat(base.renamedTo) ? base.renamedTo : undefined;
     // A rename keeps the content at the new path, so it is not a mass-delete risk.
-    if (!options.deleteApproved && !base.renamedTo) {
+    if (!options.deleteApproved && !renamedTo) {
       options.pass?.outgoingDeletes.add(path);
       return DONE;
     }
@@ -354,17 +380,19 @@ export class SyncCore {
       size: 0,
       expectedRevision: expected,
       updatedBy: this.hooks.deviceName(),
-      renamedTo: base.renamedTo ?? null,
+      renamedTo: renamedTo ?? null,
     });
     if (revision === null) return { next: "again", remote: undefined };
-    await this.bases.set({ path, revision, hash: "", deleted: true, content: "" });
+    this.hooks.writeOutcome(true);
+    await this.setBase({ path, revision, hash: "", deleted: true, content: "" });
     return DONE;
   }
 
   private async applyRemote(path: string, local: LocalSnapshot, remote: RemoteNote, options: SyncOptions): Promise<Step> {
+    if (local.exists && (await this.editorBusy(path))) return DONE;
     if (remote.deleted) {
       if (!local.exists) {
-        await this.bases.set(baseFromRemote(remote, undefined));
+        await this.setBase(baseFromRemote(remote, undefined));
         return DONE;
       }
       const target = remote.renamedTo;
@@ -377,15 +405,10 @@ export class SyncCore {
         options.pass?.incomingTrash.add(path);
         return DONE;
       }
-      const previous = this.bases.get(path);
-      // Record the tombstone first, so the delete event of the trash is not sent back.
-      await this.bases.set(baseFromRemote(remote, undefined));
-      try {
-        await this.files.trash(path);
-      } catch (error) {
-        await this.restoreBase(path, previous);
-        throw error;
-      }
+      // The delete event waits for this path's lock, so it sees the tombstone base and is not sent back.
+      // A crash between the two steps leaves a deleted file with a live base, which the next sync adopts.
+      await this.files.trash(path);
+      await this.setBase(baseFromRemote(remote, undefined));
       return DONE;
     }
 
@@ -400,20 +423,23 @@ export class SyncCore {
       }
       await this.files.create(path, content);
     }
-    await this.bases.set(baseFromRemote(remote, content));
+    await this.remember(path, content);
+    await this.setBase(baseFromRemote(remote, content));
     return DONE;
   }
 
   private async merge(path: string, local: LocalSnapshot, base: BaseRecord, remote: RemoteNote): Promise<Step> {
+    if (await this.editorBusy(path)) return DONE;
     const localContent = must(local.content);
     const result = mergeNote(base.content, localContent, must(remote.content));
     if (!result.clean) return this.conflict(path, local, remote, base.content, result.withMarkers);
-    if (result.text !== localContent && !(await this.files.replaceIfUnchanged(path, localContent, result.text))) {
-      return { next: "again", remote };
+    if (result.text !== localContent) {
+      if (!(await this.files.replaceIfUnchanged(path, localContent, result.text))) return { next: "again", remote };
+      await this.remember(path, result.text);
     }
     // The merged text now contains the remote version: that version is the new base, and
     // the next round pushes the merged text against its revision.
-    await this.bases.set(baseFromRemote(remote, remote.content));
+    await this.setBase(baseFromRemote(remote, remote.content));
     return { next: "again", remote };
   }
 
@@ -422,16 +448,17 @@ export class SyncCore {
     const localContent = must(local.content);
     const remoteContent = must(remote.content);
     if (isConflictCopyPath(path)) {
+      if (await this.editorBusy(path)) return DONE;
       // Never make a copy of a copy: put both versions into the copy, between markers.
       const merged = mergeNote(baseContent, localContent, remoteContent);
       const text = merged.clean ? merged.text : (withMarkers ?? merged.withMarkers);
       if (!(await this.files.replaceIfUnchanged(path, localContent, text))) return { next: "again", remote };
-      await this.bases.set(baseFromRemote(remote, remoteContent));
+      await this.setBase(baseFromRemote(remote, remoteContent));
       return { next: "again", remote };
     }
 
     const copyPath = await this.writeConflictCopy(path, remote);
-    await this.bases.set(baseFromRemote(remote, remoteContent));
+    await this.setBase(baseFromRemote(remote, remoteContent));
     this.hooks.notify(`Postgres sync: "${path}" was changed on this device and on ${remote.updatedBy || "another device"}. The other version is in "${copyPath}".`);
     return { next: "again", remote };
   }
@@ -453,6 +480,7 @@ export class SyncCore {
   /** This device edited a note that another device renamed. */
   private async followRename(path: string, local: LocalSnapshot, base: BaseRecord, remote: RemoteNote, target: string): Promise<Step> {
     if (!isSyncablePath(target)) return this.push(path, local, remote.syncRevision);
+    if ((await this.editorBusy(path)) || (await this.editorBusy(target))) return DONE;
     const localContent = must(local.content);
     const targetContent = await this.files.read(target);
     if (targetContent === undefined) {
@@ -466,14 +494,8 @@ export class SyncCore {
       if (result.text !== targetContent && !(await this.files.replaceIfUnchanged(target, targetContent, result.text))) {
         return { next: "again", remote };
       }
-      const previous = this.bases.get(path);
-      await this.bases.set(baseFromRemote(remote, undefined));
-      try {
-        await this.files.trash(path);
-      } catch (error) {
-        await this.restoreBase(path, previous);
-        throw error;
-      }
+      await this.files.trash(path);
+      await this.setBase(baseFromRemote(remote, undefined));
       return DONE;
     }
     // The edits overlap: keep this device's version next to the target.
@@ -485,10 +507,11 @@ export class SyncCore {
 
   /** This device renamed a note that another device edited. */
   private async mergeIntoRename(path: string, base: BaseRecord, remote: RemoteNote, target: string): Promise<Step> {
+    if (await this.editorBusy(target)) return DONE;
     const targetContent = await this.files.read(target);
     if (targetContent === undefined) {
       // The renamed file is gone too: the remote edit wins and the note comes back.
-      await this.bases.set({ ...base, renamedTo: undefined });
+      await this.setBase({ ...base, renamedTo: undefined });
       return { next: "again", remote };
     }
     const result = mergeNote(base.content, targetContent, must(remote.content));
@@ -511,30 +534,53 @@ export class SyncCore {
     throw new Error(`postgres-sync: no free name for a conflict copy of ${path}`);
   }
 
-  /** Renames a file for a remote change. The bases change first, so the rename event is not sent back. */
+  /**
+   * Renames a file for a remote change. The rename event waits for the lock of
+   * `from`, which the caller holds, so it sees the new bases and is not sent
+   * back. A crash between the steps leaves bases that the next sync adopts.
+   */
   private async renameLocally(from: string, to: string, targetBase: BaseRecord | undefined, tombstone: RemoteNote): Promise<void> {
-    const previousFrom = this.bases.get(from);
-    const previousTo = this.bases.get(to);
-    if (targetBase) await this.bases.set(targetBase);
-    await this.bases.set(baseFromRemote(tombstone, undefined));
-    try {
-      await this.files.rename(from, to);
-    } catch (error) {
-      await this.restoreBase(from, previousFrom);
-      await this.restoreBase(to, previousTo);
-      throw error;
-    }
+    await this.files.rename(from, to);
+    const cached = this.hashCache.get(from);
+    this.hashCache.delete(from);
+    if (cached) this.hashCache.set(to, cached);
+    if (targetBase) await this.setBase(targetBase);
+    await this.setBase(baseFromRemote(tombstone, undefined));
   }
 
-  private async restoreBase(path: string, previous: BaseRecord | undefined): Promise<void> {
-    if (previous) await this.bases.set(previous);
-    else await this.bases.remove(path);
+  /**
+   * True when the user typed into the note and the editor has not saved the
+   * text yet. A write to the file now could be undone by that save, so the
+   * note waits: its save is a local edit, which merges, and the next pull tries again.
+   */
+  private async editorBusy(path: string): Promise<boolean> {
+    if (!(await this.files.hasUnsavedEdit(path))) return false;
+    this.retryPaths.add(path);
+    return true;
+  }
+
+  /**
+   * Saves a base. When the local file holds the base content, the base also
+   * keeps the file's mtime and size, so the next start does not hash the file again.
+   */
+  private async setBase(record: BaseRecord): Promise<void> {
+    const { localMtime: _mtime, localSize: _size, ...rest } = record;
+    const stat = this.files.stat(record.path);
+    const cached = this.hashCache.get(record.path);
+    const sameFile = !record.deleted && stat && cached && cached.mtime === stat.mtime && cached.size === stat.size && cached.hash === record.hash;
+    await this.bases.set(sameFile ? { ...rest, localMtime: stat.mtime, localSize: stat.size } : rest);
+  }
+
+  /** Records the hash of text this engine just wrote to a file. */
+  private async remember(path: string, content: string): Promise<void> {
+    const stat = this.files.stat(path);
+    if (stat) this.hashCache.set(path, { mtime: stat.mtime, size: stat.size, hash: await sha256(content) });
   }
 
   private async readLocal(path: string, needContent: boolean): Promise<LocalSnapshot> {
     const stat = this.files.stat(path);
     if (!stat) return { exists: false, hash: "", mtime: 0 };
-    const cached = this.hashCache.get(path);
+    const cached = this.hashCache.get(path) ?? this.hashFromBase(path);
     if (!needContent && cached && cached.mtime === stat.mtime && cached.size === stat.size) {
       return { exists: true, hash: cached.hash, mtime: stat.mtime };
     }
@@ -543,6 +589,12 @@ export class SyncCore {
     const hash = await sha256(content);
     this.hashCache.set(path, { mtime: stat.mtime, size: stat.size, hash });
     return { exists: true, hash, mtime: stat.mtime, content };
+  }
+
+  private hashFromBase(path: string): { mtime: number; size: number; hash: string } | undefined {
+    const base = this.bases.get(path);
+    if (!base || base.deleted || base.localMtime === undefined || base.localSize === undefined) return undefined;
+    return { mtime: base.localMtime, size: base.localSize, hash: base.hash };
   }
 
   private async embedCached(content: string): Promise<number[]> {
