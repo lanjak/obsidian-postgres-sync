@@ -113,6 +113,21 @@ test("two devices merge concurrent edits through the real server", { skip }, asy
   assert.equal((await api.getNote("it/merge.md"))?.content, "one A\ntwo\nthree B\n");
 });
 
+// Issue #1: without an embedding server only tombstones reached the server.
+test("without an embedding server, a new, renamed and edited note reaches the other device", { skip }, async () => {
+  const a = await device("it-e", api, { embedDimensions: null });
+  const b = await device("it-f", api, { embedDimensions: null });
+  await a.edit("it/Untitled.md", "first text\n");
+  await a.rename("it/Untitled.md", "it/noembed.md");
+  await a.edit("it/noembed.md", "first text\nmore\n");
+  await b.core.pullPass();
+
+  assert.equal(await b.files.read("it/noembed.md"), "first text\nmore\n");
+  assert.equal(await b.files.read("it/Untitled.md"), undefined);
+  const res = await send({ url: `${url}/notes?path=eq.it/noembed.md&select=deleted,embedding`, method: "GET", headers: { "X-Api-Key": key } });
+  assert.deepEqual(res.json, [{ deleted: false, embedding: null }]);
+});
+
 test("overlapping edits through the real server give one conflict copy", { skip }, async () => {
   const a = await device("it-c", api, { embedDimensions: 768 });
   const b = await device("it-d", api, { embedDimensions: 768 });

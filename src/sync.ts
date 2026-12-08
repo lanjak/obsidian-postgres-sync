@@ -3,7 +3,7 @@ import type PostgresSyncPlugin from "./main";
 import { BaseStore, IndexedDbBaseStorage } from "./base-store";
 import { SyncCore, type LocalFiles } from "./engine";
 import { request } from "./http";
-import { embed, NotesApi, type Transport } from "./postgrest";
+import { embed, isConfigured, NotesApi, type Transport } from "./postgrest";
 import { findCaseInsensitivePathConflict, isSyncablePath, OutageMonitor, retryDelayMs, SerialTaskQueue, SyncFailureStatus } from "./recovery";
 
 const EDIT_DEBOUNCE_MS = 2_000;
@@ -126,7 +126,7 @@ export class SyncEngine {
   }
 
   isConfigured(): boolean {
-    return Boolean(this.settings.postgrestUrl && this.settings.apiToken && this.settings.embedUrl);
+    return isConfigured(this.settings);
   }
 
   get isRunning(): boolean {

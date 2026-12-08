@@ -28,7 +28,8 @@ export interface LocalFiles {
 
 export interface EngineHooks {
   deviceName(): string;
-  embed(text: string): Promise<number[]>;
+  /** null: no embedding server is set. */
+  embed(text: string): Promise<number[] | null>;
   notify(message: string): void;
   /** True while a local edit of the path waits for its push. A pull leaves such a note to that push, which merges. */
   hasPendingLocalEdit(path: string): boolean;
@@ -597,12 +598,14 @@ export class SyncCore {
     return { mtime: base.localMtime, size: base.localSize, hash: base.hash };
   }
 
-  private async embedCached(content: string): Promise<number[]> {
+  private async embedCached(content: string): Promise<number[] | null> {
     const input = embeddingInput(content);
     const key = await sha256(input);
     const cached = this.embedCache.get(key);
     if (cached) return cached;
     const vector = await this.hooks.embed(input);
+    // Not cached: an embedding server set later must embed this text.
+    if (vector === null) return null;
     this.embedCache.set(key, vector);
     if (this.embedCache.size > EMBED_CACHE_SIZE) {
       const oldest = this.embedCache.keys().next().value;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NotesApi } from "../src/postgrest";
+import { embed, isConfigured, NotesApi } from "../src/postgrest";
 import type { HttpRequest, HttpResponse } from "../src/node-request";
 
 const settings = { postgrestUrl: "https://notes.example.com", apiToken: "key" };
@@ -91,4 +91,40 @@ test("the history lookup asks for the newest live version with the hash", async 
     sent[0].url,
     "https://notes.example.com/note_versions?path=eq.A%20b.md&content_hash=eq.abc&deleted=is.false&order=version_id.desc&limit=1&select=sync_revision",
   );
+});
+
+test("sync needs only the PostgREST URL and API key, not an embedding server", () => {
+  assert.equal(isConfigured({ postgrestUrl: "https://notes.example.com", apiToken: "key" }), true);
+  assert.equal(isConfigured({ postgrestUrl: "https://notes.example.com", apiToken: "" }), false);
+  assert.equal(isConfigured({ postgrestUrl: "", apiToken: "key" }), false);
+});
+
+test("embed returns null and sends nothing when no embedding server is set", async () => {
+  const sent: HttpRequest[] = [];
+  const vector = await embed(
+    async (req) => {
+      sent.push(req);
+      return { status: 404, text: "not found", json: undefined };
+    },
+    { embedUrl: "", embedApiKey: "" },
+    "text",
+    "search_document",
+  );
+  assert.equal(vector, null);
+  assert.equal(sent.length, 0);
+});
+
+test("embed asks the embedding server when one is set", async () => {
+  const sent: HttpRequest[] = [];
+  const vector = await embed(
+    async (req) => {
+      sent.push(req);
+      return { status: 200, text: "", json: [{ embedding: [[0.25, 0.5]] }] };
+    },
+    { embedUrl: "https://embed.example.com", embedApiKey: "" },
+    "text",
+    "search_document",
+  );
+  assert.deepEqual(vector, [0.25, 0.5]);
+  assert.equal(sent[0]?.url, "https://embed.example.com/embedding");
 });
