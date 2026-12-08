@@ -50,7 +50,9 @@ export interface EmbedSettings {
   embedApiKey: string;
 }
 
-export async function embed(send: Transport, settings: EmbedSettings, text: string, task: "search_document" | "search_query"): Promise<number[]> {
+/** Returns null when no embedding server is set: the note is stored without an embedding. */
+export async function embed(send: Transport, settings: EmbedSettings, text: string, task: "search_document" | "search_query"): Promise<number[] | null> {
+  if (!settings.embedUrl) return null;
   const res = await send({
     url: `${settings.embedUrl}/embedding`,
     method: "POST",
@@ -66,6 +68,11 @@ export async function embed(send: Transport, settings: EmbedSettings, text: stri
 export interface PostgrestSettings {
   postgrestUrl: string;
   apiToken: string;
+}
+
+/** Sync needs only PostgREST. The embedding server is optional. */
+export function isConfigured(settings: PostgrestSettings): boolean {
+  return Boolean(settings.postgrestUrl && settings.apiToken);
 }
 
 /** Talks to the notes table and its functions through PostgREST. */

@@ -9,6 +9,8 @@ export class FakeServer implements NotesServer {
   versions: Array<{ path: string; hash: string; revision: number; deleted: boolean; updatedBy: string }> = [];
   revision = 0;
   writes = 0;
+  /** The embedding sent with the last write of each path. */
+  embeddings = new Map<string, number[] | null>();
 
   async changedSince(sinceRevision: number, withContent: boolean) {
     const rows = [...this.rows.values()]
@@ -37,6 +39,7 @@ export class FakeServer implements NotesServer {
     const current = this.rows.get(write.path);
     if (write.expectedRevision === null ? current !== undefined : current?.syncRevision !== write.expectedRevision) return null;
     this.writes += 1;
+    this.embeddings.set(write.path, write.embedding ?? null);
     return this.store(write.path, write.deleted ? "" : write.content, write.deleted, write.mtime, write.updatedBy, write.deleted ? (write.renamedTo ?? null) : null);
   }
 
@@ -179,7 +182,8 @@ export interface Device {
 export async function device(
   name: string,
   server: NotesServer,
-  options: { clock?: () => number; caseInsensitive?: boolean; storage?: MemoryBaseStorage; embedDimensions?: number } = {},
+  /** embedDimensions null: no embedding server is set. */
+  options: { clock?: () => number; caseInsensitive?: boolean; storage?: MemoryBaseStorage; embedDimensions?: number | null } = {},
 ): Promise<Device> {
   const files = new MemoryFiles(options.clock, options.caseInsensitive);
   const bases = new BaseStore(options.storage ?? new MemoryBaseStorage());
@@ -210,6 +214,7 @@ export async function device(
     deviceName: () => name,
     embed: async () => {
       result.embeds += 1;
+      if (options.embedDimensions === null) return null;
       return Array.from({ length: options.embedDimensions ?? 2 }, () => 0.1);
     },
     notify: (message) => result.notices.push(message),

@@ -96,6 +96,25 @@ test("conflict copies are not embedded", async () => {
   assert.equal(b.embeds - embedsBefore, 1);
 });
 
+// Issue #1: without an embedding server only tombstones reached the server.
+test("without an embedding server, notes, edits and renames reach the other device", async () => {
+  const server = new FakeServer();
+  const a = await device("rufipc", server, { embedDimensions: null });
+  const b = await device("rufiwork", server, { embedDimensions: null });
+  await a.edit("Untitled.md", "");
+  await a.edit("Untitled.md", "first text\n");
+  await a.rename("Untitled.md", "Plan.md");
+  await a.edit("Plan.md", "first text\nmore\n");
+  await settle(server, [a, b]);
+
+  assert.equal(await content(b, "Plan.md"), "first text\nmore\n");
+  assert.equal(await content(b, "Untitled.md"), undefined);
+  assert.equal(server.rows.get("Plan.md")?.deleted, false);
+  assert.equal(server.embeddings.get("Plan.md"), null);
+  assert.deepEqual(a.errors, []);
+  assert.ok(a.outcomes.length > 0 && a.outcomes.every(Boolean));
+});
+
 test("a stale delete does not remove a newer edit (edit beats delete)", async () => {
   const { server, a, b } = await twoDevices();
   await a.edit("Keep.md", "v1\n");

@@ -60,7 +60,7 @@ export class QdrantSyncSettingTab extends PluginSettingTab {
       },
       {
         name: "Embedding server URL",
-        desc: "llama.cpp server with --embedding enabled, e.g. https://embed.example.com",
+        desc: "Optional. A llama.cpp server with --embedding enabled, e.g. https://embed.example.com. Leave empty to sync without embeddings: the notes then have no embedding for semantic search.",
         control: { type: "text", key: "embedUrl" },
       },
       {

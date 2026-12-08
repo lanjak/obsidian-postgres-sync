@@ -1,11 +1,11 @@
 # Postgres Sync
 
-Sync your Obsidian vault across devices using a self-hosted Postgres database instead of Obsidian Sync, iCloud, or a CouchDB setup. Every note also gets embedded, so the same table doubles as a semantic search index you can query from outside Obsidian.
+Sync your Obsidian vault across devices using a self-hosted Postgres database instead of Obsidian Sync, iCloud, or a CouchDB setup. If you also set an embedding server, every note gets an embedding, so the same table is also a semantic search index that you can query from outside Obsidian.
 
 ## What you need
 
 - A Postgres instance (with the `pgvector` extension available) reachable from every device you want to sync, fronted by [PostgREST](https://postgrest.org/) - Obsidian mobile can't open a raw database connection, so PostgREST is what actually speaks HTTP to the plugin.
-- An embedding server that speaks the llama.cpp `/embedding` endpoint, also reachable from every device. Point it at any embedding model you like; 768-dim models are the default assumption in `sql/schema.sql`, but you can change the `embedding` column's dimension to match whatever you run (do this before first use - see the comment in that file).
+- Optional: an embedding server that speaks the llama.cpp `/embedding` endpoint, also reachable from every device. Sync works without it; the notes then have no embedding (the `embedding` column is null) and semantic search does not find them. Point it at any embedding model you like; 768-dim models are the default assumption in `sql/schema.sql`, but you can change the `embedding` column's dimension to match whatever you run (do this before first use - see the comment in that file).
 - The schema in `sql/schema.sql` applied to your Postgres database, with a real API key set in `app_settings.bearer_token`, and PostgREST configured to use it (see below).
 
 Obsidian Sync, CouchDB, Syncthing - none of that is needed. This plugin talks to PostgREST directly from inside Obsidian, so it works on desktop and mobile. Use HTTPS when either service is reachable outside a trusted private network. HTTP exposes note content and API keys in transit.
@@ -77,7 +77,7 @@ Open the plugin settings and fill in:
 
 - **PostgREST URL** - your PostgREST instance's address.
 - **API key** - the key you set in `app_settings.bearer_token`.
-- **Embedding server URL** - your llama.cpp embedding server's address.
+- **Embedding server URL** - optional, your llama.cpp embedding server's address. Leave it empty to sync without embeddings.
 - **Embed API key** - optional, only needed if your embedding server requires auth.
 - **Client certificate** and **Client certificate key** - optional, desktop only. Paths to PEM files that the plugin presents when a server asks for a TLS client certificate (for example a reverse proxy with mutual TLS). `~/` is expanded.
 - **Device name** - shown in the note history and in the names of conflict copies. The default is the computer's host name. The plugin stores this name on the device, not in `data.json`.
@@ -101,7 +101,7 @@ Each device keeps a base for each note: the version that the device and the serv
 
 Every upload uses compare-and-swap: the server writes the note only if it still has the revision that the plugin read. If another device wrote first, the plugin reads the note again and decides again.
 
-When the plugin cannot reach the server for 10 minutes, or cannot send changes for 10 minutes (for example because the embedding server is down), Obsidian shows a notice that stays until you close it. Local edits are kept and sent when the problem is fixed.
+When the plugin cannot reach the server for 10 minutes, or cannot send changes for 10 minutes (for example because the embedding server that you set is down), Obsidian shows a notice that stays until you close it. Local edits are kept and sent when the problem is fixed.
 
 The bases are in the device's IndexedDB, not in `data.json`. A copied vault folder has no bases. On its first sync, a note that is the same on both sides gets a base. A note that is an older version from the server history gets the newer version. Any other difference gives a conflict copy.
 
@@ -115,7 +115,7 @@ The server keeps earlier versions of each note in `note_versions` for 90 days (`
 
 ### Other details
 
-Embedding input is bounded for common local-model context limits, but Postgres always stores the complete note. The plugin does not embed conflict copies. A change that only sets a new embedding does not change the revision, so other devices do not download the note again.
+Embedding input is bounded for common local-model context limits, but Postgres always stores the complete note. The plugin does not embed conflict copies. A device with no embedding server set stores its edits without an embedding, so set the same embedding server on every device if you use semantic search. A change that only sets a new embedding does not change the revision, so other devices do not download the note again.
 
 If sync on a device is stuck, use **Reset sync state** in the settings. The device forgets its bases and compares every note with the server again.
 
